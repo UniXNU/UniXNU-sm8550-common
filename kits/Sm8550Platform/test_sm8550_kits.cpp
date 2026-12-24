@@ -13,6 +13,8 @@
 
 #include "dpu/Sm8550DscPps.h"
 #include "dpu/Sm8550DpuObservation.h"
+#include "dpu/Sm8550Dpu9Catalog.h"
+#include "dpu/Sm8550Dpu9Planes.h"
 
 #include "dp/Sm8550QmpDpTables.h"
 #include "dp/Sm8550DpCore.h"
@@ -122,6 +124,46 @@ void test_dpu_kits() {
     assert(ShengDpuObserve(&io, &obs, &res) == ShengDpuObservationComplete);
     assert(obs.mdss_version == 0x90000000u && obs.mdp_version == 0x90000000u);
     assert(res.reads > 0u);
+
+    // DPU 9.0 catalog CTL_LAYER_EXT4 & 2-LM DPU_MIXER_SOURCESPLIT pipe-priority invariant.
+    assert(sm8550_dpu9::kCtlLayerExt4 == 0x00b8u);
+    assert(sm8550_dpu9::rm::pipePriority(4u) < sm8550_dpu9::rm::pipePriority(0u));
+    assert(sm8550_dpu9::rm::pipePriority(0u) < sm8550_dpu9::rm::pipePriority(1u));
+    const sm8550_dpu9::PanelTopology shengTopo{3048u, 2032u, 2u};
+    bool active[4] = {true, true, false, false};
+    sm8550_dpu9::Geometry geom[4]{};
+    // Layer 0: scaled video only on right slice (1524..3048) -> claims VIG1.
+    // Layer 1: full-screen unscaled overlay (0..3048) -> spans both slices; src_split MUST enforce prio(left) < prio(right).
+    geom[0] = {0, 0, 800, 600, 1600, 100, 1200, 900};
+    geom[1] = {0, 0, 3048, 2032, 0, 0, 3048, 2032};
+    sm8550_dpu9::Video vid[4]{};
+    sm8550_dpu9::rm::LayerCaps caps[4] = {{false}, {true}, {false}, {false}};
+    sm8550_dpu9::rm::Plan plan{};
+    assert(sm8550_dpu9::rm::allocate(shengTopo, active, geom, vid, caps, false, true, plan));
+    assert(plan.count == 3u);
+    for (unsigned a = 0; a < plan.count; ++a) {
+        for (unsigned b = a + 1u; b < plan.count; ++b) {
+            if (plan.items[a].stage != plan.items[b].stage ||
+                (plan.items[a].slice / 2u) != (plan.items[b].slice / 2u) ||
+                plan.items[a].pipe == plan.items[b].pipe) continue;
+            const unsigned left = plan.items[a].ox0 <= plan.items[b].ox0 ? a : b;
+            const unsigned right = left == a ? b : a;
+            assert(sm8550_dpu9::rm::pipePriority(plan.items[left].pipe) <
+                   sm8550_dpu9::rm::pipePriority(plan.items[right].pipe));
+        }
+    }
+    // 1-LM topology (fuxi) remains unaffected.
+    const sm8550_dpu9::PanelTopology fuxiTopo{1080u, 2400u, 1u};
+    bool fAct[4] = {true, true, true, true};
+    sm8550_dpu9::Geometry fGeom[4] = {
+        {0, 0, 1080, 2400, 0, 0, 1080, 2400},
+        {0, 0, 64, 64, 100, 100, 64, 64},
+        {0, 0, 1080, 200, 0, 2200, 1080, 200},
+        {0, 0, 400, 300, 0, 500, 800, 600},
+    };
+    sm8550_dpu9::rm::LayerCaps fCaps[4] = {{true}, {true}, {true}, {false}};
+    assert(sm8550_dpu9::rm::allocate(fuxiTopo, fAct, fGeom, vid, fCaps, true, true, plan));
+    assert(plan.count == 4u);
 }
 
 void test_dp_kits() {

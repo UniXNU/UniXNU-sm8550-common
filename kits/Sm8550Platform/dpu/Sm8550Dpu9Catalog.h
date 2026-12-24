@@ -91,6 +91,7 @@ constexpr uint32_t kCtlLayerExt0        = 0x0040u;
 constexpr uint32_t kCtlLayerExt1        = 0x0070u;
 constexpr uint32_t kCtlLayerExt2        = 0x00a0u;
 constexpr uint32_t kCtlLayerExt3        = 0x00b0u;
+constexpr uint32_t kCtlLayerExt4        = 0x00b8u; // DMA4/DMA5 stage encoding (LM0..LM5 = 0xb8 + lm * 4)
 constexpr uint32_t kCtlFetchPipeActive  = 0x00fcu;
 constexpr uint32_t kCtlDsppFlushBase    = 0x013cu;
 

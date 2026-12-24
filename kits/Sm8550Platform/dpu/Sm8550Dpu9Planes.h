@@ -325,6 +325,15 @@ enum MrMode : uint8_t { kSolo = 0, kParallel = 1, kTimeMx = 2 };
 inline bool isVig(unsigned p)   { return p < kVigCount; }
 inline bool isDma45(unsigned p) { return p == 8u || p == 9u; }
 
+// SM8550 DPU 9.0 smart-dma-priority (DMA0..5 = 1..6, VIG0..3 = 7..10).
+// Under DPU_MIXER_SOURCESPLIT (SPLIT_LEFT_RIGHT), when two pipes share a blend
+// stage inside a split-LM pair (LM0/LM1 or LM2/LM3), hardware requires the left
+// pipe (smaller ox0) to have strictly lower priority than the right pipe.
+inline uint8_t pipePriority(unsigned p) {
+    static constexpr uint8_t kPrio[kPipeCount] = {7, 8, 9, 10, 1, 2, 3, 4, 5, 6};
+    return p < kPipeCount ? kPrio[p] : 255u;
+}
+
 inline uint32_t ctlFlushBit(unsigned p) {
     static constexpr uint8_t kBits[kPipeCount] = {0, 1, 2, 18, 11, 12, 24, 25, 13, 14};
     return p < kPipeCount ? (1u << kBits[p]) : 0u;
@@ -404,9 +413,10 @@ inline bool canShareMr(const Assign &a, const Assign &b, MrMode &outMode) {
 
 inline bool allocate(const PanelTopology &topo, const bool *active, const Geometry *geom,
                      const Video *video, const LayerCaps *caps,
-                     bool allowDma45, bool allowMr, Plan &out) {
+                     bool allowDma45, bool allowMr, Plan &out, bool srcSplit = true) {
     out = {};
     if (!topo.valid()) return false;
+    const bool enforceSplit = srcSplit && topo.mixers >= 2u;
     const uint32_t sliceW = topo.sliceWidth();
     const bool underlay = !active[0] && active[1] && active[2] && !video[1].enabled() && video[2].enabled();
     unsigned order[kMaxLayers]{}, nOrd = 0u;
@@ -467,18 +477,49 @@ inline bool allocate(const PanelTopology &topo, const bool *active, const Geomet
     }
 
     // Pass 2: assign unscaled RGB to local VIG[s] or local DMA[s].
+    // Under DPU_MIXER_SOURCESPLIT (enforceSplit), keep each split-LM pair's blend stage
+    // homogeneous by preferring DMA[s] for overlay stages (>= 6) or when Pass 1 already
+    // claimed a local VIG on any slice of the same (stage, pair).
+    const uint32_t pass1Used = used;
     uint8_t sliceAssigned = 0u;
     for (unsigned r = 0; r < nReq; ++r) {
-        if (reqs[r].pipe >= 0) { sliceAssigned |= uint8_t(1u << reqs[r].slice); continue; }
+        if (reqs[r].pipe >= 0) sliceAssigned |= uint8_t(1u << reqs[r].slice);
+    }
+    const uint8_t pass1Slices = sliceAssigned;
+    for (unsigned r = 0; r < nReq; ++r) {
+        if (reqs[r].pipe >= 0) continue;
         const unsigned s = reqs[r].slice;
-        if (!(sliceAssigned & (1u << s)) && s < kVigCount && !(used & (1u << s))) {
-            reqs[r].pipe = int8_t(s);
-            used |= (1u << s);
-            sliceAssigned |= uint8_t(1u << s);
-        } else if (kVigCount + s < kPipeCount && !(used & (1u << (kVigCount + s)))) {
-            reqs[r].pipe = int8_t(kVigCount + s);
-            used |= (1u << (kVigCount + s));
-            sliceAssigned |= uint8_t(1u << s);
+        bool preferDma = enforceSplit && reqs[r].stage >= 6u;
+        if (!preferDma && enforceSplit) {
+            const unsigned pair = s / 2u;
+            for (unsigned o = 0; o < nReq; ++o) {
+                if (reqs[o].stage == reqs[r].stage && (reqs[o].slice / 2u) == pair &&
+                    ((pass1Slices & (1u << reqs[o].slice)) || (pass1Used & (1u << reqs[o].slice)))) {
+                    preferDma = true;
+                    break;
+                }
+            }
+        }
+        if (preferDma) {
+            if (kVigCount + s < kPipeCount && !(used & (1u << (kVigCount + s)))) {
+                reqs[r].pipe = int8_t(kVigCount + s);
+                used |= (1u << (kVigCount + s));
+                sliceAssigned |= uint8_t(1u << s);
+            } else if (!(sliceAssigned & (1u << s)) && s < kVigCount && !(used & (1u << s))) {
+                reqs[r].pipe = int8_t(s);
+                used |= (1u << s);
+                sliceAssigned |= uint8_t(1u << s);
+            }
+        } else {
+            if (!(sliceAssigned & (1u << s)) && s < kVigCount && !(used & (1u << s))) {
+                reqs[r].pipe = int8_t(s);
+                used |= (1u << s);
+                sliceAssigned |= uint8_t(1u << s);
+            } else if (kVigCount + s < kPipeCount && !(used & (1u << (kVigCount + s)))) {
+                reqs[r].pipe = int8_t(kVigCount + s);
+                used |= (1u << (kVigCount + s));
+                sliceAssigned |= uint8_t(1u << s);
+            }
         }
     }
 
@@ -499,6 +540,27 @@ inline bool allocate(const PanelTopology &topo, const bool *active, const Geomet
         }
     }
 
+    // Enforce DPU_MIXER_SOURCESPLIT pipe-order invariant across every split-LM pair:
+    // same-stage siblings belong to the same layer (identical needVig), so swapping
+    // inverted left/right pipes is always valid.
+    if (enforceSplit) {
+        for (unsigned a = 0; a < nReq; ++a) {
+            if (reqs[a].pipe < 0) continue;
+            for (unsigned b = a + 1u; b < nReq; ++b) {
+                if (reqs[b].pipe < 0 || reqs[a].stage != reqs[b].stage ||
+                    (reqs[a].slice / 2u) != (reqs[b].slice / 2u)) continue;
+                const unsigned left = reqs[a].ox0 <= reqs[b].ox0 ? a : b;
+                const unsigned right = left == a ? b : a;
+                if (pipePriority(unsigned(reqs[left].pipe)) > pipePriority(unsigned(reqs[right].pipe))) {
+                    const int8_t tmp = reqs[left].pipe;
+                    reqs[left].pipe = reqs[right].pipe;
+                    reqs[right].pipe = tmp;
+                    out.borrowed = true;
+                }
+            }
+        }
+    }
+
     // Pass 4: fold remaining MR-eligible requests into REC1 (DMA0..5 before VIG0..3).
     static constexpr uint8_t kMrOrder[kPipeCount] = {4, 5, 6, 7, 8, 9, 0, 1, 2, 3};
     for (unsigned r = 0; r < nReq; ++r) {
@@ -510,6 +572,19 @@ inline bool allocate(const PanelTopology &topo, const bool *active, const Geomet
         for (unsigned pi = 0; pi < kPipeCount && !placed; ++pi) {
             const unsigned p = kMrOrder[pi];
             if (!(used & (1u << p)) || (out.mrPipeMask & (1u << p))) continue;
+            if (enforceSplit) {
+                bool orderOk = true;
+                for (unsigned k = 0; k < nReq; ++k) {
+                    if (reqs[k].pipe < 0 || reqs[k].stage != reqs[r].stage ||
+                        (reqs[k].slice / 2u) != (reqs[r].slice / 2u) || unsigned(reqs[k].pipe) == p) continue;
+                    const uint8_t pr = pipePriority(p), pk = pipePriority(unsigned(reqs[k].pipe));
+                    if ((reqs[r].ox0 < reqs[k].ox0 && pr >= pk) || (reqs[k].ox0 < reqs[r].ox0 && pk >= pr)) {
+                        orderOk = false;
+                        break;
+                    }
+                }
+                if (!orderOk) continue;
+            }
             for (unsigned h = 0; h < nReq; ++h) {
                 if (reqs[h].pipe != int8_t(p) || reqs[h].rect != 0u) continue;
                 if (!reqs[h].mrOk) break;
@@ -528,6 +603,19 @@ inline bool allocate(const PanelTopology &topo, const bool *active, const Geomet
             }
         }
         if (!placed) return false;
+    }
+
+    if (enforceSplit) {
+        for (unsigned a = 0; a < nReq; ++a) {
+            for (unsigned b = a + 1u; b < nReq; ++b) {
+                if (reqs[a].stage != reqs[b].stage || (reqs[a].slice / 2u) != (reqs[b].slice / 2u) ||
+                    reqs[a].pipe == reqs[b].pipe) continue;
+                const unsigned left = reqs[a].ox0 <= reqs[b].ox0 ? a : b;
+                const unsigned right = left == a ? b : a;
+                if (pipePriority(unsigned(reqs[left].pipe)) >= pipePriority(unsigned(reqs[right].pipe)))
+                    return false;
+            }
+        }
     }
 
     out.pipeMask = used;
